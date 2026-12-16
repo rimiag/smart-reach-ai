@@ -87,7 +87,7 @@ Full details incl. Celery and env keys: [DEPLOYMENT.md](DEPLOYMENT.md) §3.
 | Environment | How |
 |---|---|
 | **Kubernetes (minikube)** — laptop, plain manifests | `infra/k8s/README.md`: build images with `minikube image build`, `kubectl apply -k infra/k8s/overlays/local` — NodePort URLs |
-| **Kubernetes (staging VM)** — GitOps, Argo CD | `infra/k8s/GITOPS.md`: Actions → **Build K8s Images** → bump the `newTag` lines in `overlays/staging/kustomization.yaml` → push; Argo CD pulls and syncs |
+| **Kubernetes (staging VM)** — auto CI/CD | merge to main → Actions **Track 2 - Minikube Staging (CI/CD)** builds `k8s-sha-<sha7>` images and deploys to the VM's minikube via its runner — runbook: [MINIKUBE_DEPLOYMENT.md](MINIKUBE_DEPLOYMENT.md) |
 | **Staging** — Ubuntu VM `192.168.1.30`, MariaDB 10.1 | `git push origin main:staging`, then Actions → **Build and Deploy** → Run workflow |
 | **Production** — EC2, MySQL 8, behind your nginx + certbot | Actions → **Deploy to Production** (builds from `main`), then on the EC2: `docker compose --env-file .prod.env -f docker-compose.prod.yml pull` **before** `up -d --remove-orphans` (pull-only compose — `up -d` alone reuses stale images) |
 
@@ -116,10 +116,11 @@ frontend/
   src/lib/api.ts       # typed axios client
 database/              # schema_full.sql + incremental/ (manual fallback) + README
 infra/k8s/             # K8s Kustomize base + overlays: laptop minikube,
-                       #   staging-VM GitOps via Argo CD (README, GITOPS.md)
+                       #   staging-VM CI/CD overlay (README, MINIKUBE_DEPLOYMENT.md)
 docker-compose.yml     # staging stack (also runs local db+redis)
 docker-compose.prod.yml# prod stack (pull-only)
-.github/workflows/     # ci-cd.yml (staging), ci-cd-prod.yml (prod)
+.github/workflows/     # ci-cd.yml (staging), ci-cd-k8s.yml (k8s staging),
+                       #   ci-cd-prod.yml (prod)
 ```
 
 ## Configuration

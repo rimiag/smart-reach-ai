@@ -4,9 +4,9 @@ Deploy the whole stack to minikube with plain Kubernetes manifests + Kustomize
 overlays. Two consumers of the same base:
 
 - **Laptop (local)** — this README: images built into minikube, `kubectl apply -k`.
-- **Staging VM (192.168.1.30)** — GitOps: Argo CD pulls
-  `overlays/staging` (GHCR images) and syncs the cluster. See
-  [GITOPS.md](GITOPS.md).
+- **Staging VM (192.168.1.30)** — CI/CD: merging to main builds GHCR images
+  and deploys `overlays/staging` via the VM's self-hosted runner
+  (`ci-cd-k8s.yml`). See [../../MINIKUBE_DEPLOYMENT.md](../../MINIKUBE_DEPLOYMENT.md).
 
 This is the first step of the K8s path: **minikube now → staging/prod on
 managed K8s (EKS) later** — the manifests are written so that move changes
@@ -91,8 +91,7 @@ namespace "smartreach":
 | `base/09-frontend.yml` | Next.js frontend Deployment + Service (NodePort **30080**) |
 | `base/kustomization.yaml` | base resource list |
 | `overlays/local/` | laptop minikube: base as-is (local `:local` images) — this README |
-| `overlays/staging/` | staging VM GitOps overlay: GHCR `k8s-sha-*` images, real URLs — [GITOPS.md](GITOPS.md) |
-| `GITOPS.md` | Argo CD guide for the staging VM (pull-based deployment) |
+| `overlays/staging/` | staging VM overlay: GHCR `k8s-sha-*` images (tags pinned per-run by the CI/CD deploy job), real URLs — [../../MINIKUBE_DEPLOYMENT.md](../../MINIKUBE_DEPLOYMENT.md) |
 | `secrets.env.example` | template for the `smartreach-env` Secret (step 3) |
 
 Key facts before you start:
@@ -100,7 +99,7 @@ Key facts before you start:
 - **Images are built inside minikube** (`minikube image build`) with the tag
   `smartreach-ai/backend:local` / `smartreach-ai/frontend:local`. Nothing is
   pulled from a registry; the manifests use `imagePullPolicy: IfNotPresent`.
-  (The staging-VM GitOps overlay swaps these for GHCR images — GITOPS.md.)
+  (The staging-VM overlay swaps these for GHCR images — MINIKUBE_DEPLOYMENT.md.)
 - **Prefer Kustomize-aware applies**: `kubectl apply -k infra/k8s/overlays/local`
   (render-only preview: `kubectl kustomize infra/k8s/overlays/local`).
 - **The frontend bakes its API URL at build time**

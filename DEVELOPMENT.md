@@ -27,6 +27,7 @@ Timeline at a glance:
 | 2026-09-24 | Repo cleanup: docs consolidated (this file, DEPLOYMENT.md, README.md) |
 | 2026-09-24 | Kubernetes: full stack deployed on minikube (`infra/k8s/`), path to EKS mapped |
 | 2026-10-07 | GitOps: Argo CD on the staging VM — pull-based deploys, kustomize base+overlays |
+| 2026-12-15 | GitOps removed: K8s staging deploys via CI/CD on merge to main (`ci-cd-k8s.yml`) |
 
 ---
 
@@ -342,6 +343,38 @@ backend log confirm a new image booted.
   changes go through commits only.
 - Guide: `infra/k8s/GITOPS.md` (prereqs incl. VM RAM bump, Argo install,
   repo credential, promotion runbook, troubleshooting).
+
+## CI/CD replaces GitOps on the staging VM (2026-12-15)
+
+- **Argo CD removed** at the user's request: K8s staging now deploys
+  push-based. New workflow `ci-cd-k8s.yml` ("Track 2 - Minikube Staging
+  (CI/CD)") triggers on **merge to main** (markdown-only merges skipped via
+  paths-ignore) + manual dispatch, replacing the old build-only
+  `build-k8s.yml` (deleted, along with `infra/k8s/GITOPS.md`).
+- Same jobs as before (resolve main head → build `k8s-sha-<sha7>` of main,
+  frontend with the k8s NodePort API URL), PLUS a deploy job on the VM's
+  self-hosted `staging` runner: `kustomize edit set image` pins the runner's
+  local overlay copy to the built tag (nothing committed — the newTag lines
+  in `overlays/staging/kustomization.yaml` are now only a fallback default),
+  `kubectl apply -k`, rollout waits (mysql → backend → the rest), backend
+  /health smoke check, diagnostics dump on failure.
+- **Rollback**: dispatch the workflow with an older `k8s-sha-<sha7>` in the
+  `image_tag` input — build jobs are skipped via
+  `if: inputs.image_tag == ''` and the deploy job runs with
+  `always() && !failure() && (inputs.image_tag != '' || success())` so
+  skipped needs don't skip the deploy but a real build failure still does.
+- **Argo removal on the existing VM** (MINIKUBE_DEPLOYMENT.md Part 5b):
+  `kubectl -n argocd delete application smartreach-staging --cascade=orphan`
+  BEFORE `kubectl delete namespace argocd` — orphaning keeps the running
+  smartreach workloads alive; plain cascade would delete them. The next
+  pipeline run adopts them in place.
+- One-time VM adds: kustomize on PATH (deploy job needs `edit set image`)
+  and the runner user's kubeconfig pointing at the cluster
+  (MINIKUBE_DEPLOYMENT.md Part 5 gate). The 2026-10-07 entries above remain
+  as history; GITOPS.md is gone.
+- Note the coupling: main is also prod's build branch, so every merge to
+  main now deploys BOTH k8s staging (auto) and — manually — EC2 prod. Track
+  1 (compose staging, staging branch, manual) is untouched.
 
 ---
 

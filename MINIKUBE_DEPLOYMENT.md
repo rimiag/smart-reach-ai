@@ -1,16 +1,20 @@
-# Track 2 — Minikube Staging Deployment (step-by-step, handover-ready)
+# Track 2 — Minikube Staging Deployment (CI/CD, step-by-step, handover-ready)
 
 Deploy the SmartReach AI staging stack to Kubernetes (minikube, `none`
-driver) on any Ubuntu VM, managed GitOps-style by Argo CD. Written so it
-can be handed to another engineer and executed on a fresh VM unchanged.
+driver) on any Ubuntu VM, deployed automatically by GitHub Actions. Written
+so it can be handed to another engineer and executed on a fresh VM
+unchanged.
 
 **How the flow works:**
 
 ```
-GitHub Actions ("Track 2" workflow) builds images ghcr.io/...:k8s-sha-<sha7>
-   -> you bump the two newTag lines in infra/k8s/overlays/staging/kustomization.yaml
-      (commit + push to the staging branch - the ONLY manual deploy step)
-   -> Argo CD on the VM watches that folder and syncs the cluster
+merge to main
+   -> GitHub Actions ("Track 2 - Minikube Staging (CI/CD)") builds
+      ghcr.io/...:k8s-sha-<sha7 of main's head>
+   -> its deploy job runs ON the VM (self-hosted runner, label `staging`)
+        kustomize edit set image ...:<tag>   (runner-local, never committed)
+        kubectl apply -k infra/k8s/overlays/staging
+        wait for rollouts + backend /health smoke check
    -> app lives on NodePorts 30080 (frontend) / 30081 (API) / 30082 (flower)
 ```
 
@@ -18,10 +22,12 @@ GitHub Actions ("Track 2" workflow) builds images ghcr.io/...:k8s-sha-<sha7>
 
 1. Every numbered step has a **✅ Gate** — complete it before moving on.
 2. Secrets are created out-of-band per cluster (`kubectl`), never in git.
-3. Argo's `selfHeal` reverts manual `kubectl edit` changes to whatever git
-   says — intended changes go through commits.
+3. Intended manifest changes go through commits to `main` — the next merge
+   re-applies them. Manual `kubectl edit` changes persist only until the
+   next pipeline run overwrites them (there is no Argo selfHeal anymore,
+   but the pipeline is still the source of truth in practice).
 4. Do not run `docker compose` against any other project on this VM while
-   deploying k8s — ports 30080–30083 must stay free.
+   deploying k8s — ports 30080–30082 must stay free.
 
 ---
 
@@ -32,13 +38,12 @@ GitHub Actions ("Track 2" workflow) builds images ghcr.io/...:k8s-sha-<sha7>
 | VM | Ubuntu 22.04/24.04, **8 GB RAM / 4 vCPU min**, reachable by SSH |
 | VM IP | The LAN IP k8s will serve on — used in `export VM_IP=` below |
 | GitHub account | With push access to `rimiag/smart-reach-ai` |
-| PAT #1 | Classic PAT with **`read:packages`** (image pulls) |
-| PAT #2 (or same PAT) | **`repo`** scope / fine-grained **Contents: Read** (Argo reads the private repo) |
+| PAT | Classic PAT with **`read:packages`** (image pulls) |
 | `secrets.env` | A copy of `infra/k8s/secrets.env` — handed over privately, NEVER committed. If none exists: `cp infra/k8s/secrets.env.example infra/k8s/secrets.env` and fill real values (MYSQL_PASSWORD and DATABASE_URL must agree) |
 
 > ⚠️ If this VM also runs another environment (e.g. the docker-compose
 > staging on the original VM), verify 8 GB total RAM and free ports first:
-> `free -h` (need ≥ 7 GiB total) and `ss -ltn | grep -E ':(30080|30081|30082|30083)'`
+> `free -h` (need ≥ 7 GiB total) and `ss -ltn | grep -E ':(30080|30081|30082)'`
 > (must print nothing).
 
 ---
@@ -61,16 +66,30 @@ sudo install kubectl /usr/local/bin/kubectl && rm kubectl
 curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
 sudo install minikube-linux-amd64 /usr/local/bin/minikube && rm minikube-linux-amd64
 
-# 1.4 Define the VM IP used by EVERY later step
+# 1.3b CNI plugins — REQUIRED by the none driver on k8s 1.24+. Without
+#      them, minikube start dies with NOT_FOUND_CNI_PLUGINS.
+CNI_PLUGIN_VERSION=$(curl -s https://api.github.com/repos/containernetworking/plugins/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+')
+curl -LO "https://github.com/containernetworking/plugins/releases/download/${CNI_PLUGIN_VERSION}/cni-plugins-linux-amd64-${CNI_PLUGIN_VERSION}.tgz"
+sudo mkdir -p /opt/cni/bin
+sudo tar -C /opt/cni/bin -xzf "cni-plugins-linux-amd64-${CNI_PLUGIN_VERSION}.tgz"
+rm "cni-plugins-linux-amd64-${CNI_PLUGIN_VERSION}.tgz"
+
+# 1.4 kustomize (the CI/CD deploy job uses "kustomize edit set image")
+curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
+sudo install kustomize /usr/local/bin/kustomize && rm kustomize
+
+# 1.5 Define the VM IP used by EVERY later step
 export VM_IP=<this-vm-LAN-IP>        # e.g. 192.168.1.30 — set in EVERY new SSH session
 
-# 1.5 Firewall (skip if ufw is inactive)
-sudo ufw allow 30080/tcp && sudo ufw allow 30081/tcp && sudo ufw allow 30082/tcp && sudo ufw allow 30083/tcp
+# 1.6 Firewall (skip if ufw is inactive)
+sudo ufw allow 30080/tcp && sudo ufw allow 30081/tcp && sudo ufw allow 30082/tcp
 ```
 
-**✅ Gate 1:** `minikube version` + `kubectl version --client` print versions;
-`echo $VM_IP` shows the IP; `curl -s http://checkip.amazonaws.com` works
-(the VM needs outbound internet).
+**✅ Gate 1:** `minikube version`, `kubectl version --client` and
+`kustomize version` all print versions; `ls /opt/cni/bin` shows plugin
+binaries (bridge, host-local, ...); `echo $VM_IP` shows the IP;
+`curl -s http://checkip.amazonaws.com` works (the VM needs outbound
+internet).
 
 > The `none` driver runs the control plane directly on the VM, so NodePorts
 > bind on `$VM_IP` itself — no port-forwarding needed, ever.
@@ -80,8 +99,13 @@ sudo ufw allow 30080/tcp && sudo ufw allow 30081/tcp && sudo ufw allow 30082/tcp
 ## Part 2 — Start the cluster
 
 ```bash
-sudo minikube start --driver=none --memory=6g --cpus=3
+# none driver ignores --memory/--cpus and uses the whole machine - no flags.
+# If this dies with NOT_FOUND_CNI_PLUGINS, Part 1.3b was skipped.
+sudo minikube start --driver=none
 sudo chown -R $USER $HOME/.kube                      # make kubeconfig user-readable
+# Newer minikube (>= 1.39) already writes the kubeconfig to YOUR home, so
+# the copy below may fail with "No such file or directory" - that is fine.
+# It only matters if `kubectl get nodes` says the config is missing.
 mkdir -p $HOME/.kube && sudo cp -i /root/.kube/config $HOME/.kube/config && sudo chown $USER $HOME/.kube/config
 ```
 
@@ -113,110 +137,92 @@ secrets.env agreed before creating the secret.
 
 ---
 
-## Part 4 — Point git at THIS VM, build the first images
+## Part 4 — Point git at THIS VM (once per VM)
 
 The frontend's API URL is baked into its bundle at BUILD time, and the
 configmap tells the backend which browser origin to allow. Both must use
-`$VM_IP` — do this ONCE per VM **before** the first image build.
+`$VM_IP` — do this ONCE per VM **before** the first deploy.
 
 ```bash
-# 4.1 On your machine — repo, staging branch: set the repo variable so the
-#     build bakes the right URL (GitHub → Settings → Variables → Actions,
-#     or: gh variable set K8S_NEXT_PUBLIC_API_URL --body "http://$VM_IP:30081")
+# 4.1 Set the repo variable so the build bakes the right URL (GitHub →
+#     Settings → Variables → Actions, or from your machine):
+#     gh variable set K8S_NEXT_PUBLIC_API_URL --body "http://$VM_IP:30081"
 
 # 4.2 Edit infra/k8s/overlays/staging/patches/configmap.yaml — replace the
 #     old VM IP in all three values with $VM_IP:
 #       API_URL:       "http://<VM_IP>:30081"
 #       FRONTEND_URL:  "http://<VM_IP>:30080"
 #       CORS_ORIGINS:  "http://<VM_IP>:30080"
-#     commit + push the staging branch
+#     get both commits onto main (that merge IS the first deploy)
 ```
 
-```bash
-# 4.3 Run the first build:
-#     GitHub → Actions → "Track 2 - Minikube Staging (build; Argo deploys)"
-#     → Run workflow (branch dropdown is ignored — it always builds the
-#       staging branch head). Wait for green.
-
-# 4.4 Get the built tag and bump the overlay to it:
-git ls-remote https://github.com/rimiag/smart-reach-ai staging | cut -c1-7
-#     put k8s-sha-<that-sha> into BOTH newTag: lines in
-#     infra/k8s/overlays/staging/kustomization.yaml, commit + push staging
-```
-
-**✅ Gate 4:** GHCR (repo → Packages) shows both
-`smart-reach-ai-backend/frontend` with tag `k8s-sha-<sha7>`, and
-`git log origin/staging -1` on your machine is the tag-bump commit.
+**✅ Gate 4:** GitHub shows the repo variable `K8S_NEXT_PUBLIC_API_URL` =
+`http://$VM_IP:30081`, and `overlays/staging/patches/configmap.yaml` on
+main carries the same IP in all three values.
 
 ---
 
-## Part 5 — Argo CD (one-time)
+## Part 5 — Let the runner deploy to this cluster (one-time)
+
+The deploy job of `ci-cd-k8s.yml` runs on the self-hosted runner already
+installed on this VM (label `staging` — same one the docker-compose Track 1
+uses). It needs three things, all as the user the runner service runs as:
 
 ```bash
-# 5.1 Install + UI on NodePort 30083
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-kubectl -n argocd get pods -w        # wait until ALL Running (~2 min), then Ctrl+C
-kubectl -n argocd patch svc argocd-server \
-  -p '{"spec":{"type":"NodePort","ports":[{"port":80,"nodePort":30083}]}}'
+# 5.1 Switch to the runner user (adjust name; check with systemctl cat github-actions-runner or similar)
+sudo -iu <runner-user>
 
-# 5.2 Initial admin password (user: admin — change it after first login)
-kubectl -n argocd get secret argocd-initial-admin-secret \
-  -o jsonpath='{.data.password}' | base64 -d; echo
+# 5.2 kubectl + kustomize must be on PATH and working (Part 1 installed them
+#     system-wide, so usually already true)
+kubectl version --client | head -1 && kustomize version
 
-# 5.3 Give Argo read access to the private repo
-kubectl -n argocd create secret generic smart-reach-ai-repo \
-  --from-literal=type=git \
-  --from-literal=url=https://github.com/rimiag/smart-reach-ai \
-  --from-literal=username=<github-username> \
-  --from-literal=password=<PAT with repo read>
-kubectl -n argocd label secret smart-reach-ai-repo \
-  argocd.argoproj.io/secret-type=repository
-
-# 5.4 Register the Application
-cat << 'YAML' | kubectl apply -f -
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata:
-  name: smartreach-staging
-  namespace: argocd
-spec:
-  project: default
-  source:
-    repoURL: https://github.com/rimiag/smart-reach-ai
-    targetRevision: staging          # tracks the staging branch head
-    path: infra/k8s/overlays/staging
-  destination:
-    server: https://kubernetes.default.svc
-    namespace: smartreach
-  syncPolicy:
-    automated:
-      prune: true     # resources removed from git get removed from cluster
-      selfHeal: true  # manual cluster edits get reverted to git
-    retry:
-      limit: 5
-      backoff: { duration: 15s, factor: 2, maxDuration: 5m }
-YAML
+# 5.3 KUBECONFIG must point at this cluster
+kubectl get nodes            # must print minikube Ready
 ```
 
-Argo polls git every ~3 min; the UI **Refresh** button hurries it. The
-first sync takes ~5 min (MySQL initializes → backend creates tables →
-worker/scheduler/flower unblock).
+If 5.3 fails (runner user never got the kubeconfig), copy it:
 
-**✅ Gate 5:** UI loads at `http://$VM_IP:30083`, all argocd pods Running,
-and the `smartreach-staging` app appears (Synced or Progressing).
+```bash
+# as the admin user who ran Part 2:
+sudo cp -i $HOME/.kube/config /home/<runner-user>/.kube/config
+sudo chown -R <runner-user>: /home/<runner-user>/.kube
+```
+
+**✅ Gate 5:** as the runner user, `kubectl get nodes` → `minikube Ready`
+and `kustomize version` prints a version.
+
+### Part 5b — Remove Argo CD (only if this cluster ran the old GitOps flow)
+
+Clusters deployed before 2026-12-15 have Argo CD installed (~0.8 GB RAM +
+NodePort 30083). Remove it WITHOUT taking the running stack down — the
+`--cascade=orphan` flag is what keeps the smartreach workloads alive:
+
+```bash
+kubectl -n argocd delete application smartreach-staging --cascade=orphan
+kubectl delete namespace argocd
+```
+
+Then verify the stack survived:
+
+```bash
+kubectl -n smartreach get pods     # all still Running
+ss -ltn | grep 30083               # must print nothing (port reclaimed)
+```
+
+The next `ci-cd-k8s.yml` run adopts the orphaned workloads — the deploy is
+a plain `kubectl apply`, which updates the same Deployments in place.
 
 ---
 
 ## Part 6 — Verification (deployment is confirmed ONLY here)
 
-Run in order; a green Track 2 build alone proves nothing is deployed.
+Run in order; a green workflow run alone proves nothing is on the cluster.
 
-**V1 — Argo synced**
+**V1 — The pipeline run went green**
 
-```bash
-kubectl -n argocd get applications
-# smartreach-staging   Synced   Healthy
-```
+GitHub → Actions → "Track 2 - Minikube Staging (CI/CD)" — the latest run
+(build + deploy) is green. The run page shows which `k8s-sha-<sha7>` it
+deployed.
 
 **V2 — All workloads Running**
 
@@ -230,7 +236,7 @@ kubectl -n smartreach get pods
 ```bash
 kubectl -n smartreach get deploy \
   -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image'
-# every app row must show :k8s-sha-<sha7> matching Part 4's tag
+# every app row must show :k8s-sha-<sha7> matching the run from V1
 ```
 
 **V4 — Endpoints respond**
@@ -261,20 +267,21 @@ curl -s -i -m 5 -X OPTIONS http://$VM_IP:30081/api/v1/auth/register \
 
 ```bash
 # RELEASE
-git push (code) -> staging branch
-GitHub: Track 2 workflow -> Run -> green          # new k8s-sha-<sha7> in GHCR
-edit BOTH newTag lines -> k8s-sha-<new-sha>       # overlays/staging/kustomization.yaml
-commit + push -> staging branch
-wait <= 3 min (or Argo UI Refresh)                # then re-run V1–V4
+merge to main                          # that's it - the workflow builds AND deploys
+GitHub: watch "Track 2 - Minikube Staging (CI/CD)" go green, then re-run V2–V4
 
 # ROLLBACK
-git revert the tag-bump commit (or point both newTag lines at an older
-k8s-sha-*) and push — Argo rolls the old images out. No VM access needed.
+GitHub: Actions -> Track 2 -> Run workflow -> image_tag = k8s-sha-<old7>
+(builds are skipped; that tag deploys as-is. Old tags stay in GHCR.)
 
-# SECRET CHANGE (secret is out-of-band; Argo never touches it)
+# MANUAL DEBUG STATE
+a manual kubectl edit persists until the next pipeline run re-applies git -
+redo it as a proper manifest commit to main instead
+
+# SECRET CHANGE (secret is out-of-band; the pipeline never touches it)
 kubectl -n smartreach delete secret smartreach-env
 kubectl -n smartreach create secret generic smartreach-env --from-env-file=<updated-file>
-kubectl -n smartreach rollout restart deploy
+kubectl -n smartreach rollout restart deployment
 ```
 
 ---
@@ -283,8 +290,7 @@ kubectl -n smartreach rollout restart deploy
 
 1. VM credentials + its LAN IP (their `$VM_IP`)
 2. `secrets.env` — privately, never via chat/commit
-3. GitHub username + PAT with `repo` + `read:packages` (and repo write
-   access, or the engineer's own account with access)
+3. GitHub username + PAT with `read:packages`
 4. This file — Parts 1–7 are the complete procedure, in order
 5. Warning: if `$VM_IP` differs from the IP in
    `overlays/staging/patches/configmap.yaml` (committed git state) and the
