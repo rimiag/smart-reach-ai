@@ -24,10 +24,11 @@ guides were consolidated into this file; live ops questions start here.
 **Fourth environment — Kubernetes:** Kustomize base + overlays in
 [infra/k8s/](infra/k8s/). Two consumers: the local laptop minikube
 (`overlays/local`, [infra/k8s/README.md](infra/k8s/README.md)) and the
-staging VM (192.168.1.30, minikube none driver) running **GitOps** — Argo CD
-pulls `overlays/staging` (GHCR images) and syncs the cluster
-([infra/k8s/GITOPS.md](infra/k8s/GITOPS.md)). The compose file above remains
-the compose-staging deployment method; the EC2 prod flow is untouched.
+staging VM (192.168.1.30, minikube none driver) deployed by **CI/CD** — a
+merge to main builds GHCR images and the VM's runner runs `kubectl apply -k
+overlays/staging` ([MINIKUBE_DEPLOYMENT.md](MINIKUBE_DEPLOYMENT.md), workflow
+`ci-cd-k8s.yml`). The compose file above remains the compose-staging
+deployment method; the EC2 prod flow is untouched.
 
 ---
 
@@ -600,7 +601,7 @@ docker exec -i smart-reach-ai-prod-db-1 sh -c \
 |---|---|
 | [README.md](README.md) | What the product is, quick start, stack |
 | [infra/k8s/README.md](infra/k8s/README.md) | Kubernetes deployment: minikube (laptop), the path to EKS |
-| [infra/k8s/GITOPS.md](infra/k8s/GITOPS.md) | Staging VM K8s via Argo CD: pull-based deploys, image promotion runbook |
+| [MINIKUBE_DEPLOYMENT.md](MINIKUBE_DEPLOYMENT.md) | Staging VM K8s: CI/CD deploys on merge to main, runbook + rollback |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Full build history: every iteration, feature, and lesson |
 | [database/README.md](database/README.md) | Manual schema scripts: usage, verification, full recovery |
 | [MARIADB_10.1_COMPATIBILITY.md](MARIADB_10.1_COMPATIBILITY.md) | Why indexed strings are capped at 191 chars (utf8mb4 on MariaDB 10.1) |

@@ -1,10 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# Staging VM (192.168.1.30, minikube none driver) - the GitOps overlay.
-# Argo CD watches THIS folder on the staging branch and syncs the cluster
-# (infra/k8s/GITOPS.md). Every release = update the two newTag lines below
-# to the k8s-sha-<sha7> produced by the "Build K8s Images" workflow, then
-# commit + push. Rollback = git revert (old tags stay in GHCR).
+# Staging VM (192.168.1.30, minikube none driver) - the CI/CD overlay.
+# The deploy job in ci-cd-k8s.yml (push to main) runs "kustomize edit set
+# image" against its runner-local copy of THIS folder and kubectl-applies
+# it - the newTag lines below are only the FALLBACK default for a manual
+# "kubectl apply -k", never edited per release. Rollback = re-run the
+# ci-cd-k8s workflow with an older k8s-sha-<sha7> in its image_tag input.
 namespace: smartreach
 resources:
   - ../../base
@@ -17,7 +18,7 @@ images:
     newTag: k8s-sha-a0d1f2f   # <- replace after each "Build K8s Images" run
 patches:
   # The 5 app deployments pull the private GHCR images; the one-time
-  # ghcr-pull secret must exist in the namespace (GITOPS.md step 2).
+  # ghcr-pull secret must exist in the namespace (MINIKUBE_DEPLOYMENT.md Part 3).
   - path: patches/imagepull.yaml
     target:
       kind: Deployment

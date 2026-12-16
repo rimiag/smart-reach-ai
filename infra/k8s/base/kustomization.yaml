@@ -3,7 +3,7 @@ kind: Kustomization
 # The shared base: environment-neutral manifests. Images are intentionally
 # left as the LOCAL names (smartreach-ai/*:local) - overlays rewrite them:
 #   overlays/local   -> keeps local names (laptop minikube, images built into it)
-#   overlays/staging -> rewrites to ghcr.io/rimiag/* k8s-sha-* (GitOps, GITOPS.md)
+#   overlays/staging -> rewrites to ghcr.io/rimiag/* k8s-sha-* (CI/CD deploy, MINIKUBE_DEPLOYMENT.md)
 # The __MINIKUBE_IP__ placeholder in 02-configmap.yml is machine-specific:
 # bake it in one-time before first local apply (README step 4).
 resources:

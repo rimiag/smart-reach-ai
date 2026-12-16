@@ -1,0 +1,237 @@
+# =============================================================================
+# SmartReach AI - CI/CD MINIKUBE STAGING (push to main, kubectl deploy)
+# =============================================================================
+# Replaces the retired GitOps flow (old build-k8s.yml + Argo CD, removed
+# 2026-12-15). Merging to main now BUILDS and DEPLOYS to the minikube
+# cluster on the staging VM (192.168.1.30) automatically:
+#
+#   merge to main
+#     -> build backend + frontend -> ghcr.io/...:k8s-sha-<sha7> of main's head
+#     -> deploy job runs ON the VM (self-hosted runner, label `staging`)
+#          - kustomize edit set image ...:<tag>   (runner-local, NOT committed)
+#          - kubectl apply -k infra/k8s/overlays/staging
+#          - wait for every rollout + backend /health smoke check
+#
+# The newTag lines committed in overlays/staging/kustomization.yaml are only
+# a fallback default; this job overrides them on every run. No tag-bump
+# commits, no Argo - the runner pushes to the cluster directly.
+#
+# ROLLBACK: Actions -> this workflow -> Run workflow -> put an older
+# k8s-sha-<sha7> tag into the image_tag input. The build jobs are skipped
+# and that tag is deployed as-is (old tags stay in GHCR forever).
+#
+# Tag namespaces never overlap: sha-* = compose staging (Track 1, manual,
+# staging branch), k8s-sha-* = THIS workflow (main), prod-* = EC2 prod.
+#
+# Frontend: NEXT_PUBLIC_API_URL is baked at BUILD time (k8s serves the API
+# on NodePort 30081), default http://192.168.1.30:30081 - override with the
+# repo variable K8S_NEXT_PUBLIC_API_URL.
+#
+# One-time VM prerequisites (MINIKUBE_DEPLOYMENT.md Part 5): kubectl AND
+# kustomize on the runner's PATH, and the runner user's kubeconfig pointing
+# at the minikube cluster. Secrets (smartreach-env, ghcr-pull) stay
+# out-of-band - kubectl/Argo-style selfHeal does not exist here, manual
+# kubectl edits simply persist until the next pipeline run re-applies git.
+#
+# Markdown-only merges are skipped (paths-ignore) - they cannot change the
+# app, so they should not burn a build + redeploy.
+# =============================================================================
+
+name: "Track 2 - Minikube Staging (CI/CD)"
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Existing k8s-sha-* tag to deploy instead of building (rollback). Leave empty for a normal release.'
+        required: false
+        default: ''
+
+concurrency:
+  group: ci-cd-k8s
+  cancel-in-progress: false
+
+jobs:
+  # Single source of truth for the image tag: the head of main at the moment
+  # the run starts. Build and deploy reuse this output, so build and deploy
+  # can never disagree about which commit is going out.
+  resolve:
+    name: Resolve main head
+    runs-on: ubuntu-latest
+    outputs:
+      short: ${{ steps.sha.outputs.short }}
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      # Deploy target is fixed by the trigger (push to main) or by the
+      # image_tag input - the dialog branch choice never changes either.
+      - name: Notice - what this run does
+        run: echo "::notice::A merge to main auto-deploys the K8S staging cluster (minikube on the VM 192.168.1.30). Rollback - run this workflow manually and put an older k8s-sha-<sha7> into the image_tag input."
+      - name: Short sha of main head
+        id: sha
+        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-backend:
+    name: Build backend image
+    needs: resolve
+    if: inputs.image_tag == ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (k8s-sha-* tags - K8s staging ONLY)
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/rimiag/smart-reach-ai-backend:k8s-sha-${{ needs.resolve.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-frontend:
+    name: Build frontend image
+    needs: resolve
+    if: inputs.image_tag == ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # NEXT_PUBLIC_* is baked at build time - the K8S NodePort URL, NOT the
+      # compose-staging :8000 one (repo variable K8S_NEXT_PUBLIC_API_URL
+      # overrides the default).
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/rimiag/smart-reach-ai-frontend:k8s-sha-${{ needs.resolve.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.K8S_NEXT_PUBLIC_API_URL || 'http://192.168.1.30:30081' }}
+
+  deploy:
+    name: Deploy to minikube (VM 192.168.1.30)
+    needs: [resolve, build-backend, build-frontend]
+    # Rollback runs (image_tag set) deliberately skip the build jobs; the
+    # always() lets deploy start when needs were skipped, while !failure()
+    # still stops the deploy if a real build broke.
+    if: ${{ always() && !failure() && !cancelled() && (inputs.image_tag != '' || success()) }}
+    runs-on: [self-hosted, staging]
+    env:
+      DEPLOY_TAG: ${{ inputs.image_tag != '' && inputs.image_tag || format('k8s-sha-{0}', needs.resolve.outputs.short) }}
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      # Fails fast with a clear message instead of a cryptic mid-deploy error
+      # when the one-time VM setup (Part 5 of MINIKUBE_DEPLOYMENT.md) is
+      # missing - usually the runner user lacks kubeconfig or kustomize.
+      - name: Verify tooling
+        run: |
+          kubectl version --client | head -1
+          kustomize version
+          echo "kubeconfig context - $(kubectl config current-context)"
+
+      # Rewrites the overlay's image refs to the exact tag this run built.
+      # This edits only the runner's fresh checkout - nothing is committed,
+      # git keeps serving the fallback tags. grep -c exits non-zero if the
+      # tag ended up on zero lines (kustomize edit silently matched nothing).
+      - name: Pin the overlay to DEPLOY_TAG (runner-local, never committed)
+        working-directory: infra/k8s/overlays/staging
+        run: |
+          kustomize edit set image \
+            smartreach-ai/backend=ghcr.io/rimiag/smart-reach-ai-backend:${DEPLOY_TAG} \
+            smartreach-ai/frontend=ghcr.io/rimiag/smart-reach-ai-frontend:${DEPLOY_TAG}
+          echo "Image refs carrying ${DEPLOY_TAG} - $(kustomize build . | grep -c "${DEPLOY_TAG}")"
+
+      - name: Apply manifests
+        run: kubectl apply -k infra/k8s/overlays/staging
+
+      # mysql first (backend crash-loops without it), then backend, then the
+      # rest - worker/scheduler/flower sit in initContainers until backend
+      # /health passes, so their waits resolve as soon as backend is up.
+      # First-ever deploy needs the long timeouts (MySQL initialize + GHCR
+      # image pulls).
+      - name: Wait for rollouts
+        run: |
+          kubectl -n smartreach rollout status statefulset/mysql --timeout=600s
+          kubectl -n smartreach rollout status deployment/backend --timeout=600s
+          for d in worker scheduler flower frontend redis; do
+            kubectl -n smartreach rollout status deployment/$d --timeout=600s
+          done
+
+      - name: Smoke check backend /health
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://192.168.1.30:30081/health || true)
+            if [ "$code" = "200" ]; then
+              echo "[OK] backend /health answered 200"
+              exit 0
+            fi
+            echo "attempt $i/12 - HTTP ${code:-none}, waiting..."
+            sleep 5
+          done
+          echo "::error::backend /health never answered 200 on 192.168.1.30:30081"
+          exit 1
+
+      # Without this the real crash reason stays on the VM and every failed
+      # run needs a manual SSH session to diagnose.
+      - name: Dump diagnostics on failure
+        if: failure()
+        run: |
+          echo "=== pods ==="
+          kubectl -n smartreach get pods -o wide || true
+          echo "=== images in use ==="
+          kubectl -n smartreach get deploy -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image' || true
+          echo "=== backend deployment events ==="
+          kubectl -n smartreach describe deployment backend | tail -30 || true
+          echo "=== backend logs (last 100) ==="
+          kubectl -n smartreach logs deployment/backend --tail=100 || true
+          echo "=== mysql logs (last 40) ==="
+          kubectl -n smartreach logs statefulset/mysql --tail=40 || true
+          echo "=== VM resources ==="
+          free -h || true
+          df -h / || true
